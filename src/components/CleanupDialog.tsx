@@ -41,6 +41,20 @@ const NOTES: Partial<Record<CleanupType, string>> = {
     + 'Anything an enabled addon requires is never listed.',
 };
 
+/** Items a section's "Select all" covers: only the preselected ones.  An item
+ *  that is not preselected removes data that may still be needed, so it must
+ *  be ticked by itself, never in bulk. */
+export function bulkSelectableIds(section: CleanupSection): string[] {
+  return section.items.filter((i) => i.selected).map((i) => i.id);
+}
+
+/** The section's selection after its "Select all" checkbox is clicked */
+export function toggleSectionBulk(section: CleanupSection, current: ReadonlySet<string>): Set<string> {
+  const bulk = bulkSelectableIds(section);
+  if (bulk.length > 0 && bulk.every((id) => current.has(id))) return new Set();
+  return new Set([...current, ...bulk]);
+}
+
 const CleanupDialog: React.FC<CleanupDialogProps> = ({
   type,
   items,
@@ -67,10 +81,7 @@ const CleanupDialog: React.FC<CleanupDialogProps> = ({
   };
 
   const toggleAllExtra = (section: CleanupSection) => {
-    setSelectedExtra((prev) => ({
-      ...prev,
-      [section.key]: prev[section.key].size === section.items.length ? new Set() : new Set(section.items.map((i) => i.id)),
-    }));
+    setSelectedExtra((prev) => ({ ...prev, [section.key]: toggleSectionBulk(section, prev[section.key]) }));
   };
 
   useEffect(() => {
@@ -210,7 +221,9 @@ const CleanupDialog: React.FC<CleanupDialogProps> = ({
                 </>
               )}
 
-              {extraSections.filter((s) => s.items.length > 0).map((section) => (
+              {extraSections.filter((s) => s.items.length > 0).map((section) => {
+                const bulk = bulkSelectableIds(section);
+                return (
                 <React.Fragment key={section.key}>
                   <div className="cleanup-section-label" style={{ marginTop: '12px' }}>
                     {section.label} ({section.items.length})
@@ -218,10 +231,12 @@ const CleanupDialog: React.FC<CleanupDialogProps> = ({
                   {section.note && (
                     <div style={{ fontSize: '0.8rem', opacity: 0.7, margin: '4px 0 8px' }}>{section.note}</div>
                   )}
-                  <label className="cleanup-select-all" onClick={() => toggleAllExtra(section)}>
-                    <input type="checkbox" checked={selectedExtra[section.key].size === section.items.length} readOnly />
-                    <span>Select all ({section.items.length})</span>
-                  </label>
+                  {bulk.length > 0 && (
+                    <label className="cleanup-select-all" onClick={() => toggleAllExtra(section)}>
+                      <input type="checkbox" checked={bulk.every((id) => selectedExtra[section.key].has(id))} readOnly />
+                      <span>{bulk.length === section.items.length ? `Select all (${bulk.length})` : `Select all recommended (${bulk.length})`}</span>
+                    </label>
+                  )}
                   <div className="cleanup-items">
                     {section.items.map((item) => (
                       <label key={item.id} className="cleanup-item" onClick={() => toggleExtra(section.key, item.id)}
@@ -235,7 +250,8 @@ const CleanupDialog: React.FC<CleanupDialogProps> = ({
                     ))}
                   </div>
                 </React.Fragment>
-              ))}
+                );
+              })}
             </>
           )}
         </div>

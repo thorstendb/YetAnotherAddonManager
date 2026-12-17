@@ -6,7 +6,7 @@ import AdmZip from 'adm-zip';
 import { AddonSettingsData, SavedVarsInfo, SvBallastFinding } from './shared/types';
 import { writeFileAtomic } from './shared/atomicWrite';
 import { openZip } from './shared/zipArchive';
-import { BallastContext, KNOWN_WORLDS, RuleHit, collectBallast, lastCharacterNames, summarizeBallast } from './svBallast';
+import { RuleHit, collectBallast, lastCharacterNames, summarizeBallast } from './svBallast';
 import { removeEntries } from './svParse';
 
 /**
@@ -540,26 +540,6 @@ function isOwnedSavedVars(file: string, existingLower: Set<string>): boolean {
   return baseName.startsWith('ZO_') || existingLower.has(baseName.toLowerCase());
 }
 
-/** Worlds and character names that have a section in AddOnSettings.txt */
-function readCharacterSections(addonsPath: string): { worlds: string[]; names: string[] } {
-  const settingsPath = getSettingsPath(addonsPath);
-  const worlds = new Set<string>();
-  const names = new Set<string>();
-  if (fs.existsSync(settingsPath)) {
-    for (const line of fs.readFileSync(settingsPath, 'utf-8').split(/\r?\n/)) {
-      const header = line.trim().slice(1);
-      if (!line.trim().startsWith('#')) continue;
-      // Character names may contain a dash — split at the known world name first
-      const world = KNOWN_WORLDS.find((w) => header.startsWith(`${w}-`))
-        ?? (header.lastIndexOf('-') > 0 ? header.slice(0, header.lastIndexOf('-')) : undefined);
-      if (!world) continue;
-      worlds.add(world);
-      names.add(header.slice(world.length + 1));
-    }
-  }
-  return { worlds: [...worlds], names: [...names] };
-}
-
 /**
  * Ballast inside the SavedVariables of installed addons.  Files that cannot
  * be parsed are skipped — they are never touched.
@@ -573,26 +553,11 @@ function scanSavedVarsBallast(
   const existingLower = new Set(existingAddonNames.map((n) => n.toLowerCase()));
   const files = fs.readdirSync(svDir).filter((f) => f.endsWith('.lua') && isOwnedSavedVars(f, existingLower));
 
-  const sections = readCharacterSections(addonsPath);
-  // Without any character section nothing can be judged per character
-  const recorded = new Set<string>();
-  if (sections.names.length > 0) {
-    for (const file of files) {
-      try {
-        for (const name of lastCharacterNames(fs.readFileSync(path.join(svDir, file)))) recorded.add(name);
-      } catch { /* unreadable — skipped below as well */ }
-    }
-  }
-  const ctx: BallastContext = {
-    playedWorlds: sections.worlds,
-    unknownCharacters: [...recorded].filter((n) => !sections.names.includes(n)),
-  };
-
   const result: { file: string; buf: Buffer; hits: RuleHit[] }[] = [];
   for (const file of files) {
     try {
       const buf = fs.readFileSync(path.join(svDir, file));
-      const hits = collectBallast(file, buf, ctx);
+      const hits = collectBallast(file, buf);
       if (hits.length > 0) result.push({ file, buf, hits });
     } catch (err) {
       console.warn(`[YAAM] SavedVariables ballast scan skipped ${file}:`, err instanceof Error ? err.message : err);

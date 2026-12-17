@@ -540,6 +540,9 @@ export function compareVersionStrings(a: string, b: string, catalogDateEpoch?: n
     // Examples: "49" vs "3.16.5", "316.5" vs "3.16.5", "31605" vs "3.16.5"
     // Exception: pre-release tags reduce segment count naturally
     //   ("1.2-beta" parses as [1,2] + preRelease="beta") — NOT a scheme change.
+    // A plain prefix ("1.0" vs "1.0.8") deliberately stays inconclusive: it is
+    // the typical stale manifest header (LibQRCode never bumps ## Version).
+    // Two CATALOG versions have no stale header — see compareCatalogVersions.
     if ((aIsShort && bIsSemver) || (aIsSemver && bIsShort)) {
       const shorter = aIsShort ? va : vb;
       const longer = aIsShort ? vb : va;

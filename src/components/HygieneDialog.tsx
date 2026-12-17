@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 import React, { useEffect, useRef, useState } from 'react';
 import { BundledLibReport } from '../../electron/shared/types';
+import { BundledLibTone, adviseBundledLib, byTone } from '../../electron/shared/bundledLibAdvice';
 
 export interface HygieneStray {
   file: string;
@@ -22,6 +23,11 @@ export interface HygieneDup {
 }
 
 
+
+/** Whether one of the offered fixes addresses this library (see App.tsx keys) */
+export function fixOffered(b: BundledLibReport, fixes: { key: string }[]): boolean {
+  return fixes.some((f) => f.key === `update:${b.name}` || b.embedded.some((e) => f.key === `fork:${e.parent}`));
+}
 
 /** A fix YAAM can offer for a bundled-library problem — the user decides. */
 export interface HygieneFix {
@@ -101,6 +107,12 @@ const HygieneDialog: React.FC<HygieneDialogProps> = ({
 
   const totalItems = strayManifests.length + duplicates.length + unclaimedRootFiles.length;
   const totalSelected = repairSel.size + staleSel.size + dupSel.size + unclaimedSel.size + fixSel.size;
+  // Nothing to tick: the dialog only reports, so it gets a Close button instead of Apply
+  const infoOnly = totalItems === 0 && fixes.length === 0;
+  const libAdvice = bundledLibs
+    .map((b) => ({ b, advice: adviseBundledLib(b, fixOffered(b, fixes)) }))
+    .sort(byTone);
+  const needsYou = libAdvice.some(({ advice }) => advice.tone !== 'info');
 
   const handleConfirm = () => {
     if (totalSelected === 0) return;
@@ -131,6 +143,15 @@ const HygieneDialog: React.FC<HygieneDialogProps> = ({
             </div>
           ) : (
             <>
+              {infoOnly && (
+                <div style={{ fontSize: '0.857rem', margin: '0 0 10px' }}>
+                  ℹ️ Nothing to select — the AddOns folder itself is clean.{' '}
+                  {needsYou
+                    ? 'Below are libraries that exist more than once; YAAM cannot change them, '
+                      + 'but each entry says what you can do.'
+                    : 'Below are libraries that exist more than once, for information — nothing to do.'}
+                </div>
+              )}
               {broken.length > 0 && (
                 <>
                   <div className="cleanup-section-label">
@@ -219,58 +240,31 @@ const HygieneDialog: React.FC<HygieneDialogProps> = ({
                 </>
               )}
 
-              {bundledLibs.length > 0 && (() => {
+              {libAdvice.length > 0 && (() => {
                 // Same severity scale as the log: orange = act, yellow = maybe, grey = fine
-                const broken = bundledLibs.filter((b) => b.brokenRegistration);
-                const outdated = bundledLibs.filter((b) => b.standaloneOutdated && !b.brokenRegistration);
-                const differing = bundledLibs.filter((b) => b.versionMismatch && !b.standaloneOutdated && !b.brokenRegistration);
-                const same = bundledLibs.filter((b) => !b.versionMismatch);
-                const copyText = (e: BundledLibReport['embedded'][number]) =>
-                  `${e.parent} ${e.viaFileList ? 'loads from' : 'bundles in'} ${e.relPath} (` +
-                  (e.versionUnknown ? 'version unreadable'
-                    : `v${e.version || e.addonVersion || '?'}${e.versionFromLibStub ? ' via LibStub' : ''}`) + ')';
+                const toneStyle: Record<BundledLibTone, React.CSSProperties> = {
+                  attention: { color: 'var(--orange)', fontWeight: 700 },
+                  warn: { color: 'var(--yellow)' },
+                  info: { opacity: 0.65 },
+                };
+                const toneIcon: Record<BundledLibTone, string> = { attention: '⚠️', warn: '•', info: '📚' };
                 return (
                   <>
                     <div className="cleanup-section-label" style={{ marginTop: '12px' }}>
-                      Bundled libraries ({bundledLibs.length})
+                      Libraries present more than once ({libAdvice.length})
                     </div>
                     <div style={{ fontSize: '0.8rem', opacity: 0.7, margin: '4px 0 8px' }}>
-                      These libraries exist standalone AND inside other addons. YAAM never deletes
-                      an embedded copy — whether the host still works without it depends on its code.
-                      Where a safe fix exists, it is offered below.
+                      A copy inside another addon that has its own manifest is an addon to ESO: of several
+                      with the same name it loads only the one with the highest AddOnVersion. A copy that
+                      another addon loads straight from its own folder always runs in addition to yours.
+                      YAAM never deletes files inside another addon; where a safe fix exists, it is offered below.
                     </div>
                     <div className="cleanup-items">
-                      {broken.map((b) => (
-                        <div key={b.name} className="cleanup-item" style={{ color: 'var(--orange)', fontWeight: 700 }}>
+                      {libAdvice.map(({ b, advice }) => (
+                        <div key={b.name} className="cleanup-item" style={{ alignItems: 'flex-start' }}>
                           <span>
-                            ⚠️ {b.name} — {b.embedded.filter((e) => e.placeholderVersion).map((e) => e.parent).join(', ')}{' '}
-                            registers its own copy with an unfilled version placeholder. The current{' '}
-                            {b.name} (v{b.standaloneVersion || '?'}) then cannot initialize its handlers.
-                          </span>
-                        </div>
-                      ))}
-                      {outdated.map((b) => (
-                        <div key={b.name} className="cleanup-item" style={{ color: 'var(--orange)', fontWeight: 700 }}>
-                          <span>
-                            ⚠️ {b.name} — your standalone copy (v{b.standaloneVersion || '?'}) is OLDER than the
-                            one bundled in {b.embedded.map((e) => `${e.parent} (v${e.version || '?'})`).join(', ')}.
-                          </span>
-                        </div>
-                      ))}
-                      {differing.map((b) => (
-                        <div key={b.name} className="cleanup-item" style={{ color: 'var(--yellow)' }}>
-                          <span>
-                            {b.name} — two different copies are live: your standalone v
-                            {b.standaloneVersion || '?'} and {b.embedded.map(copyText).join(', ')}.
-                            Often harmless; the suspect if {b.name} misbehaves.
-                          </span>
-                        </div>
-                      ))}
-                      {same.map((b) => (
-                        <div key={b.name} className="cleanup-item" style={{ opacity: 0.65 }}>
-                          <span>
-                            📚 {b.name} v{b.standaloneVersion || '?'} — also bundled in{' '}
-                            {b.embedded.map((e) => e.parent).join(', ')} (same version, nothing to do)
+                            <span style={toneStyle[advice.tone]}>{toneIcon[advice.tone]} {advice.summary}</span>
+                            <span style={{ display: 'block', fontSize: '0.8rem', opacity: 0.7 }}>{advice.reason}</span>
                           </span>
                         </div>
                       ))}
@@ -300,8 +294,8 @@ const HygieneDialog: React.FC<HygieneDialogProps> = ({
           )}
         </div>
         <div className="settings-actions" style={{ padding: '12px 16px' }}>
-          <button className="restore-btn" onClick={onCancel}>Cancel</button>
-          <button
+          <button className="restore-btn" onClick={onCancel}>{infoOnly ? 'Close' : 'Cancel'}</button>
+          {!infoOnly && <button
             className="restore-btn ie-action-btn"
             onClick={handleConfirm}
             disabled={totalSelected === 0}
@@ -313,7 +307,7 @@ const HygieneDialog: React.FC<HygieneDialogProps> = ({
                   fixSel.size > 0 && `${fixSel.size} install`,
                 ].filter(Boolean).join(', ')})`
               : ''}
-          </button>
+          </button>}
         </div>
       </div>
     </div>

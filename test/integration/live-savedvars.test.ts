@@ -66,5 +66,6 @@ describe.skipIf(!haveLive)('live SavedVariables', () => {
     } finally {
       box.dispose();
     }
-  });
+    // Copies the whole live AddOns and SavedVariables folders first: 4–6 s
+  }, 30_000);
 });

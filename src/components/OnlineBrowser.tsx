@@ -7,6 +7,12 @@ import RichText, { stripBBCode } from './RichText';
 import { shortenCharName } from '../App';
 import type { SelectMods } from './AddonTreeItem';
 import { classifyInstallState } from '../../electron/shared/installState';
+import {
+  UNCERTAIN_ADVICE, UncertainDates, catalogUncertainDates, describeUncertainDates, shortDate,
+} from '../../electron/shared/updateDates';
+
+/** Tooltip of an uncertain match: the dates that cause it, then what it can mean */
+const uncertainTitle = (d: UncertainDates) => `Uncertain match — ${describeUncertainDates(d)} ${UNCERTAIN_ADVICE}`;
 
 function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -370,6 +376,19 @@ const OnlineBrowser: React.FC<OnlineBrowserProps> = ({
     [localAddonByDir]
   );
 
+  /** Uncertain match: the catalog version reads older than the installed
+   *  one, but it was published later — returns the two dates (see updateDates.ts) */
+  const getUncertainDates = useCallback(
+    (addon: CatalogAddon): UncertainDates | undefined => {
+      for (const dir of addon.directories) {
+        const local = localAddonByDir.get(dir);
+        if (local && local.version) return catalogUncertainDates(local, addon);
+      }
+      return undefined;
+    },
+    [localAddonByDir]
+  );
+
   // Use the authoritative set of updatable catalog IDs from App.tsx.
   // This ensures the ESOUI tree shows the exact same updates as the
   // AddOns/Libraries panels (same matching priority chain).
@@ -608,6 +627,8 @@ const OnlineBrowser: React.FC<OnlineBrowserProps> = ({
             const isLocalNewer = installed && localVer && addon.version
               ? compareVersionStrings(localVer, addon.version, addon.date) > 0
               : false;
+            const uncertainDates = isLocalNewer ? getUncertainDates(addon) : undefined;
+            const uncertain = !!uncertainDates;
             const isExpanded = expandedIds.has(addon.id);
             const isCurrentlyInstalling = installingAddonId === addon.id;
             const catName = getCategoryName(addon.categoryId);
@@ -648,9 +669,17 @@ const OnlineBrowser: React.FC<OnlineBrowserProps> = ({
                   <span className="tree-label">
                     {addon.name}
                     {addon.version && <span className="tree-version"> v{addon.version}</span>}
-                    {localVer && (hasUpdate || isLocalNewer) && <span className="tree-local-version"> [local: v{localVer}]</span>}
+                    {/* An uncertain match is caused by the dates: show them with the versions */}
+                    {uncertainDates && <span className="tree-version"> ({shortDate(uncertainDates.candidate)})</span>}
+                    {localVer && (hasUpdate || isLocalNewer) && (
+                      <span className="tree-local-version">
+                        {' '}[local: v{localVer}{uncertainDates && ` (${shortDate(uncertainDates.installed)})`}]
+                      </span>
+                    )}
                     {hasUpdate && <span className="tree-update-badge" title="Update available — catalog has a newer version">⬆️</span>}
-                    {isLocalNewer && <span className="tree-regression-badge" title="Local version is newer than catalog — possible version scheme change">⚠️</span>}
+                    {isLocalNewer && (uncertainDates
+                      ? <span className="tree-regression-badge" title={uncertainTitle(uncertainDates)}>❓</span>
+                      : <span className="tree-regression-badge" title="Local version is newer than catalog — possible version scheme change">⚠️</span>)}
                     {overlayTargets?.has(addon.id) && (
                       <span className="tree-overlay-badge" title={`Language patch / fix pack for "${overlayTargets.get(addon.id)}" — installs into its folder as an overlay (main identity preserved)`}> 🧩</span>
                     )}
@@ -670,9 +699,10 @@ const OnlineBrowser: React.FC<OnlineBrowserProps> = ({
                         handleInstall(addon);
                       }}
                       disabled={isCurrentlyInstalling}
-                      title={isLocalNewer ? `Downgrade to catalog version (v${addon.version})` : installed ? 'Reinstall' : bundledOnly ? bundledNote : 'Install'}
+                      title={uncertainDates ? `Install catalog version v${addon.version}. ${uncertainTitle(uncertainDates)}`
+                        : isLocalNewer ? `Downgrade to catalog version (v${addon.version})` : installed ? 'Reinstall' : bundledOnly ? bundledNote : 'Install'}
                     >
-                      {isCurrentlyInstalling ? '⏳' : isLocalNewer ? '⬇️' : installed ? '🔄' : '📥'}
+                      {isCurrentlyInstalling ? '⏳' : uncertain ? '❓' : isLocalNewer ? '⬇️' : installed ? '🔄' : '📥'}
                     </button>
                     {installed && onDelete && deletableDir && (
                       <button
@@ -1055,12 +1085,15 @@ const OnlineBrowser: React.FC<OnlineBrowserProps> = ({
                   ? checkUpdateAvailable(localAddonForBtn, infoAddon) : false;
                 const isLocalNewer = installed && localAddonForBtn && infoAddon.version
                   ? compareVersionStrings(localAddonForBtn.version, infoAddon.version, infoAddon.date) > 0 : false;
+                const uncertainDates = isLocalNewer && localAddonForBtn ? catalogUncertainDates(localAddonForBtn, infoAddon) : undefined;
+                const uncertain = !!uncertainDates;
                 const isCurrentlyInstalling = installingAddonId === infoAddon.id;
                 return (
+                  <>
                   <div className="addon-info-actions">
                     <button className="info-action-btn" onClick={() => { setInfoAddonId(null); handleInstall(infoAddon); }} disabled={isCurrentlyInstalling}
-                      title={isCurrentlyInstalling ? 'Installing…' : hasUpdate ? 'Update to catalog version' : isLocalNewer ? `Downgrade to v${infoAddon.version}` : installed ? 'Reinstall' : 'Install'}>
-                      {isCurrentlyInstalling ? '⏳' : hasUpdate ? '⬆️' : isLocalNewer ? '⬇️' : installed ? '🔄' : '📥'} {isCurrentlyInstalling ? 'Installing…' : hasUpdate ? 'Update' : isLocalNewer ? 'Downgrade' : installed ? 'Reinstall' : 'Install'}
+                      title={isCurrentlyInstalling ? 'Installing…' : hasUpdate ? 'Update to catalog version' : uncertainDates ? uncertainTitle(uncertainDates) : isLocalNewer ? `Downgrade to v${infoAddon.version}` : installed ? 'Reinstall' : 'Install'}>
+                      {isCurrentlyInstalling ? '⏳' : hasUpdate ? '⬆️' : uncertain ? '❓' : isLocalNewer ? '⬇️' : installed ? '🔄' : '📥'} {isCurrentlyInstalling ? 'Installing…' : hasUpdate ? 'Update' : uncertain ? 'Install (uncertain match)' : isLocalNewer ? 'Downgrade' : installed ? 'Reinstall' : 'Install'}
                     </button>
                     {installed && onDelete && installedDir && (
                       <button className="info-action-btn danger" onClick={() => { setInfoAddonId(null); onDelete(installedDir); }} title="Delete installed addon">
@@ -1078,6 +1111,13 @@ const OnlineBrowser: React.FC<OnlineBrowserProps> = ({
                       </button>
                     )}
                   </div>
+                  {uncertainDates && (
+                    // The dates are the cause of the uncertain match: spelled out, not only in a tooltip
+                    <div style={{ padding: '0 12px 8px', fontSize: '0.85em', color: 'var(--yellow)' }}>
+                      ❓ Uncertain match — {describeUncertainDates(uncertainDates)} {UNCERTAIN_ADVICE}
+                    </div>
+                  )}
+                  </>
                 );
               })()}
               {!jsonPopupIds.has(infoAddonId) ? (

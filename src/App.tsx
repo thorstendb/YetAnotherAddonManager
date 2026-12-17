@@ -23,6 +23,11 @@ import CleanupDialog, { CleanupSection, CleanupType } from './components/Cleanup
 import BackupCleanupDialog, { formatSize } from './components/BackupCleanupDialog';
 import UpdateAllDialog, { UpdatableAddon } from './components/UpdateAllDialog';
 import HygieneDialog, { HygieneStray, HygieneDup, HygieneFix } from './components/HygieneDialog';
+import { adviseBundledLib } from '../electron/shared/bundledLibAdvice';
+import {
+  MTIME_UPDATE_SLACK_SECONDS, ReplacementVerdict, UncertainDates, datedPair, describeUncertainDates, installedRelease,
+  publishedLaterButOlder, replacementUncertainDates, replacementVerdict,
+} from '../electron/shared/updateDates';
 
 /** A hygiene fix plus the catalog entry it installs — the target stays in App */
 type HygieneFixWithTarget = HygieneFix & { catalogAddon: CatalogAddon };
@@ -60,13 +65,6 @@ function ballastSection(findings: SvBallastFinding[]): CleanupSection {
   };
 }
 
-/**
- * Slack for the stateless mtime update hint.  The manifest's mtime approximates
- * the install time, but Finder extraction preserves ZIP-internal times which
- * predate the catalog publish by up to the author's pack-to-upload delay —
- * only a catalog date clearly AFTER the manifest mtime counts as a hint.
- */
-const MTIME_UPDATE_SLACK_SECONDS = 48 * 3600;
 
 /** Shared empty set — keeps "nothing related" a stable memo result. */
 const EMPTY_NAMES: ReadonlySet<string> = new Set<string>();
@@ -799,6 +797,7 @@ function App() {
   const replacementCandidates = useMemo(() => {
     const map = new Map<string, CatalogAddon>();
     if (catalogAddons.length === 0) return map;
+    const best = new Map<string, { ca: CatalogAddon; verdict: ReplacementVerdict }>();
     // Build dir → all catalog entries mapping
     const dirToAll = new Map<string, CatalogAddon[]>();
     for (const ca of catalogAddons) {
@@ -826,18 +825,24 @@ function App() {
         // Skip entries where the shared dir is only a bundled secondary
         // (not directories[0]) — this addon just bundles a lib, not a real replacement
         if (ca.directories[0] !== addon.folderName) continue;
-        // Skip if the current match's version is already >= the replacement
-        // (no point suggesting a swap when the installed version is current)
-        if (currentMatch && currentMatch.version) {
-          const cmp = compareVersionStrings(currentMatch.version, ca.version, ca.date);
-          if (cmp >= 0) continue;
-        }
-        const existing = map.get(addon.folderName);
-        if (!existing || ca.totalDownloads > existing.totalDownloads) {
-          map.set(addon.folderName, ca);
+        // Skip unless the replacement reads newer — or reads older but was
+        // published later (an uncertain match, typically the maintained fork
+        // of an abandoned original that restarted its numbering)
+        const verdict = currentMatch ? replacementVerdict(currentMatch, ca) : 'newer';
+        if (verdict === 'not-newer') continue;
+        // A confirmed replacement always beats an uncertain one; among equals
+        // prefer the higher downloads (more likely the maintained fork)
+        const existing = best.get(addon.folderName);
+        if (
+          !existing ||
+          (verdict === 'newer' && existing.verdict === 'uncertain') ||
+          (verdict === existing.verdict && ca.totalDownloads > existing.ca.totalDownloads)
+        ) {
+          best.set(addon.folderName, { ca, verdict });
         }
       }
     }
+    for (const [folder, { ca }] of best) map.set(folder, ca);
     return map;
   }, [addons, catalogAddons, getCatalogAddon, overlayTargetNames]);
 
@@ -1490,12 +1495,16 @@ function App() {
   );
 
   /**
-   * "Might update": an untracked addon whose version comparison cannot decide
-   * (callers have already ruled out a definite update via isUpdateAvailable).
-   *   not-tracked — version schemes are incomparable ("2025.03.14" vs "v5")
-   *   date-newer  — versions say "local is newer", but the catalog published
-   *                 well AFTER the manifest landed on disk, so the verdict is
-   *                 likely a scheme artifact ("2.3.22 build 1442" vs "2.3.22")
+   * "Might update": the version comparison cannot decide (callers have
+   * already ruled out a definite update via isUpdateAvailable).
+   *   not-tracked — untracked addon, version schemes are incomparable
+   *                 ("2025.03.14" vs "v5")
+   *   date-newer  — UNCERTAIN MATCH: the catalog version reads older than the
+   *                 installed one, but it was published later (see
+   *                 updateDates.ts).  Checked against the most precise date
+   *                 there is: the catalog date of the release YAAM installed,
+   *                 or — for untracked or externally modified folders — the
+   *                 manifest's mtime with slack.
    */
   const getMightUpdateReason = useCallback(
     (addon: AddonInfo, match: { catalogAddon: CatalogAddon; layered: boolean }): 'not-tracked' | 'date-newer' | undefined => {
@@ -1503,12 +1512,18 @@ function App() {
       if (recentlyUpdated.has(ca.id)) return undefined;
       // Layered folders have their own dialog section
       if (match.layered) return undefined;
-      // Only untracked addons (no/empty catalogVersion) can be "might update"
-      if (addon.yaamMeta?.catalogVersion) return undefined;
+      const trackedVersion = addon.yaamMeta?.catalogVersion;
+      const anchor = addon.yaamMeta?.localVersion;
+      if (trackedVersion && (!anchor || addon.version === anchor)) {
+        // Tier 2 decides by the tracked release; its downgrade guard keeps an
+        // older-reading version out of the confirmed updates
+        return publishedLaterButOlder(trackedVersion, ca.version, ca.date, addon.yaamMeta?.catalogDate) ? 'date-newer' : undefined;
+      }
       const localVer = getEffectiveVersion(addon, ca);
       if (localVer.trim() === ca.version.trim() || versionsDigitEqual(localVer, ca.version)) return undefined;
       const cmp = compareVersionStrings(localVer, ca.version, ca.date);
-      if (cmp === 0) return 'not-tracked';
+      // Incomparable schemes: only untracked folders, a tracked one has its anchor
+      if (cmp === 0) return trackedVersion ? undefined : 'not-tracked';
       if (cmp > 0 && addon.manifestMtime && ca.date > addon.manifestMtime + MTIME_UPDATE_SLACK_SECONDS) return 'date-newer';
       return undefined;
     },
@@ -1618,7 +1633,8 @@ function App() {
   // independent of the folder's main addon.  needsReapply overlays (overwritten
   // by a main-addon update) always count as actionable.
   const overlayUpdates = useMemo(() => {
-    const items: { folderName: string; addonTitle: string; overlay: CatalogAddon; installedVersion: string; needsReapply: boolean; evidence: 'db' | 'manifest' }[] = [];
+    // uncertain: the patch version reads older but was published later — listed, never preselected or counted
+    const items: { folderName: string; addonTitle: string; overlay: CatalogAddon; installedVersion: string; needsReapply: boolean; evidence: 'db' | 'manifest'; uncertain: boolean; uncertainDates?: UncertainDates }[] = [];
     const seen = new Set<string>();
     for (const addon of addons) {
       const match = getCatalogMatch(addon);
@@ -1627,6 +1643,7 @@ function App() {
         if (seen.has(ov.catalogAddon.id) || recentlyUpdated.has(ov.catalogAddon.id)) continue;
         const installedVersion = ov.trackedVersion ?? addon.version;
         let hasUpdate = false;
+        let uncertain = false;
         if (ov.needsReapply) {
           hasUpdate = true;
         } else if (ov.evidence === 'db') {
@@ -1639,11 +1656,17 @@ function App() {
           const lv = addon.version;
           if (lv && lv.trim() !== ov.catalogAddon.version.trim() && !versionsDigitEqual(lv, ov.catalogAddon.version)) {
             hasUpdate = compareVersionStrings(lv, ov.catalogAddon.version, ov.catalogAddon.date) <= 0;
+            // Reads older, but published after the manifest landed on disk
+            uncertain = !hasUpdate && publishedLaterButOlder(lv, ov.catalogAddon.version, ov.catalogAddon.date,
+              addon.manifestMtime, MTIME_UPDATE_SLACK_SECONDS);
           }
         }
-        if (hasUpdate) {
+        if (hasUpdate || uncertain) {
           seen.add(ov.catalogAddon.id);
-          items.push({ folderName: addon.folderName, addonTitle: addon.title, overlay: ov.catalogAddon, installedVersion, needsReapply: !!ov.needsReapply, evidence: ov.evidence });
+          const uncertainDates = uncertain
+            ? datedPair({ version: addon.version, date: addon.manifestMtime, fromFiles: true }, ov.catalogAddon)
+            : undefined;
+          items.push({ folderName: addon.folderName, addonTitle: addon.title, overlay: ov.catalogAddon, installedVersion, needsReapply: !!ov.needsReapply, evidence: ov.evidence, uncertain, uncertainDates });
         }
       }
     }
@@ -1723,24 +1746,26 @@ function App() {
       //  attention (orange, bold) — a problem the user has to act on
       //  warn                     — two copies live, may well be harmless
       //  info                     — identical copies, nothing to do
-      for (const b of bundledLibs.filter((x) => x.brokenRegistration)) {
-        for (const e of b.embedded.filter((x) => x.placeholderVersion)) {
+      // A maintained replacement of the HOST removes its own copy for good:
+      // offered for a broken registration, and for a differing copy the host
+      // loads itself (those always run next to the standalone one)
+      for (const b of bundledLibs) {
+        const hosts = b.brokenRegistration ? b.embedded.filter((x) => x.placeholderVersion)
+          : b.versionMismatch ? b.embedded.filter((x) => x.viaFileList) : [];
+        for (const e of hosts) {
           const fork = replacementCandidates.get(e.parent);
-          const fix: HygieneFixWithTarget | undefined = fork && {
+          if (!fork || fixes.some((f) => f.key === `fork:${e.parent}`)) continue;
+          const host = addons.find((a) => a.folderName === e.parent);
+          const current = host && getCatalogAddon(host);
+          const uncertainDates = current ? replacementUncertainDates(current, fork) : undefined;
+          fixes.push({
             key: `fork:${e.parent}`,
             label: `Switch ${e.parent} to "${fork.name}" v${fork.version}`,
-            detail: `Another catalog entry maintains this folder. Check that it no longer ships its own ${b.name}.`,
+            detail: `Another catalog entry maintains this folder. Check that it no longer ships its own ${b.name}.`
+              + (uncertainDates ? ` Uncertain match: ${describeUncertainDates(uncertainDates)}` : ''),
             recommended: false, // a different author's addon: opt-in, like replacements in Update All
             catalogAddon: fork,
-          };
-          if (fix) fixes.push(fix);
-          addLog(
-            `${e.parent} loads its own ${b.name} and registers it with an unfilled version placeholder — ` +
-            `the current ${b.name} (v${b.standaloneVersion || '?'}) then cannot initialize its handlers. ` +
-            (fix ? `Fix: switch to the maintained "${fork!.name}".` : `No maintained replacement in the catalog — contact the author of ${e.parent}.`),
-            'attention',
-            { strong: true, action: fix && { label: `Switch to ${fork!.name}`, onClick: () => { installAddonRef.current?.(fix.catalogAddon); } } },
-          );
+          });
         }
       }
       for (const b of bundledLibs.filter((x) => x.standaloneOutdated && !x.brokenRegistration)) {
@@ -1754,26 +1779,21 @@ function App() {
           catalogAddon: ca,
         };
         if (fix) fixes.push(fix);
-        addLog(
-          `Your standalone ${b.name} (v${b.standaloneVersion || '?'}) is OLDER than the copy in ` +
-          `${b.embedded.map((e) => `${e.parent} (v${e.version || '?'})`).join(', ')} — update ${b.name}`,
-          'attention',
-          { strong: true, action: fix && { label: `Update ${b.name}`, onClick: () => { installAddonRef.current?.(fix.catalogAddon); } } },
-        );
       }
-      for (const b of bundledLibs.filter((x) => x.versionMismatch && !x.standaloneOutdated && !x.brokenRegistration)) {
-        const where = b.embedded
-          .map((e) => `${e.parent} (${e.versionUnknown ? 'version unreadable' : `v${e.version || e.addonVersion || '?'}${e.versionFromLibStub ? ' via LibStub' : ''}`})`)
-          .join(', ');
-        addLog(
-          `Bundled library: ${where} loads its own copy of ${b.name}; you also have ${b.name} ` +
-          `v${b.standaloneVersion || '?'} installed standalone — two different copies are live`,
-          'warn'
-        );
+      // One line per library, worded like the dialog (adviseBundledLib)
+      let harmless = 0;
+      for (const b of bundledLibs) {
+        const fix = fixes.find((f) => f.key === `update:${b.name}` || b.embedded.some((e) => f.key === `fork:${e.parent}`));
+        const advice = adviseBundledLib(b, !!fix);
+        if (advice.tone === 'info') {
+          harmless++;
+          continue;
+        }
+        const action = fix && { label: fix.label, onClick: () => { installAddonRef.current?.(fix.catalogAddon); } };
+        addLog(`${advice.summary} ${advice.reason}`, advice.tone, { strong: advice.tone === 'attention', action });
       }
-      const identical = bundledLibs.filter((b) => !b.versionMismatch);
-      if (identical.length > 0) {
-        addLog(`Bundled libraries: ${identical.length} also present inside other addons at the same version (nothing to do)`, 'info');
+      if (harmless > 0) {
+        addLog(`Libraries present more than once: ${harmless} without effect (ESO loads one copy, or the same code twice) — nothing to do`, 'info');
       }
       setHygieneFixes(fixes);
 
@@ -2457,6 +2477,8 @@ function App() {
       seen.add(replacement.id);
       const addon = addons.find(a => a.folderName === folderName);
       if (!addon) continue;
+      const current = getCatalogAddon(addon);
+      const uncertainDates = current ? replacementUncertainDates(current, replacement) : undefined;
       updatable.push({
         folderName,
         title: addon.title,
@@ -2465,6 +2487,8 @@ function App() {
         catalogId: replacement.id,
         replacement: true,
         replacementName: replacement.name,
+        uncertain: !!current && replacementVerdict(current, replacement) === 'uncertain',
+        uncertainDates,
       });
     }
 
@@ -2487,6 +2511,8 @@ function App() {
         ambiguous: match.ambiguous,
         mightUpdate: true,
         mightUpdateReason: reason,
+        // The same installed date getMightUpdateReason judged by
+        uncertainDates: reason === 'date-newer' ? datedPair(installedRelease(addon), ca) : undefined,
       });
     }
 
@@ -2505,6 +2531,8 @@ function App() {
         overlay: true,
         overlayOf: item.addonTitle || item.folderName,
         needsReapply: item.needsReapply,
+        uncertain: item.uncertain,
+        uncertainDates: item.uncertainDates,
       });
     }
 
@@ -2532,7 +2560,7 @@ function App() {
 
     // Show selection dialog
     setUpdateAllList(updatable);
-  }, [addons, addonPath, getCatalogMatch, addLog, updatingAll, isUpdateAvailable, getMightUpdateReason, getEffectiveVersion, replacementCandidates, overlayUpdates, layeredItems]);
+  }, [addons, addonPath, getCatalogMatch, getCatalogAddon, addLog, updatingAll, isUpdateAvailable, getMightUpdateReason, getEffectiveVersion, replacementCandidates, overlayUpdates, layeredItems]);
 
   const handleUpdateAllConfirm = useCallback(async (selectedCatalogIds: string[]) => {
     setUpdateAllList(null);
@@ -3561,9 +3589,9 @@ function App() {
         unreferencedCount={unreferencedLibs.size}
         unusedCount={unusedAddons.length}
         updateCount={updateCount}
-        mightUpdateCount={mightUpdateCount}
+        mightUpdateCount={mightUpdateCount + overlayUpdates.filter((i) => i.uncertain).length}
         replacementCount={replacementCandidates.size}
-        overlayUpdateCount={overlayUpdates.length}
+        overlayUpdateCount={overlayUpdates.filter((i) => !i.uncertain).length}
         layeredCount={layeredItems.length}
         baselineCount={baselineCandidates.entries.length}
         updatingAll={updatingAll}

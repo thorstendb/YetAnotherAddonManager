@@ -4,10 +4,11 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { BallastContext, collectBallast, lastCharacterNames, summarizeBallast } from '../../electron/svBallast';
+import { collectBallast, isBallastExcluded, lastCharacterNames, summarizeBallast } from '../../electron/svBallast';
 import { parseSavedVars, removeEntries, selectPath } from '../../electron/svParse';
-import { cleanupSettingsSelected, previewCleanupSettings, undoCleanupSettings } from '../../electron/settingsManager';
+import { cleanupSettings, cleanupSettingsSelected, previewCleanupSettings, undoCleanupSettings } from '../../electron/settingsManager';
 import { listsGameProcess } from '../../electron/gameProcess';
+import { CleanupSection, toggleSectionBulk } from '../../src/components/CleanupDialog';
 
 type Lua = string | number | boolean | { [key: string]: Lua };
 
@@ -49,12 +50,11 @@ const perCharacter = eso('Some_SV', {
     Ghost: { legacy: true },
   } },
 });
-const ctx: BallastContext = { playedWorlds: ['EU Megaserver'], unknownCharacters: ['Ghost'] };
 const b = (s: string) => Buffer.from(s, 'utf-8');
 
 describe('ballast rules', () => {
   it('finds CraftStore storage entries no character owns anymore — preselected', () => {
-    const [hit] = collectBallast('CraftStoreFixedAndImproved.lua', b(craftStore), ctx);
+    const [hit] = collectBallast('CraftStoreFixedAndImproved.lua', b(craftStore));
     expect(hit.findingId).toBe('craftstore-empty-storage');
     expect(hit.defaultSelected).toBe(true);
     expect(hit.nodes.map((n) => n.key)).toEqual(['|H0:item:1|h|h', '|H0:item:3|h|h']);
@@ -63,36 +63,30 @@ describe('ballast rules', () => {
   });
 
   it('finds old LibDebugLogger entries but keeps its settings', () => {
-    const [hit] = collectBallast('LibDebugLogger.lua', b(debugLog), ctx);
+    const [hit] = collectBallast('LibDebugLogger.lua', b(debugLog));
     expect(hit.nodes).toHaveLength(3);
     const out = removeEntries(b(debugLog), hit.nodes).output.toString();
     expect(out).toContain('["minLogLevel"] = "I"');
   });
 
-  it('offers other servers and unknown characters, never preselected', () => {
-    const hits = collectBallast('Some_SV.lua', b(perCharacter), ctx);
-    expect(hits.map((h) => [h.findingId, h.defaultSelected, h.nodes.map((n) => n.key)])).toEqual([
-      ['world:NA Megaserver', false, ['NA Megaserver']],
-      ['character:Ghost', false, ['8798292000000001', 'Ghost']],
-    ]);
-  });
-
-  it('judges nothing per server or character without AddOnSettings sections', () => {
-    expect(collectBallast('Some_SV.lua', b(perCharacter), { playedWorlds: [], unknownCharacters: [] })).toEqual([]);
+  it('never offers data per character or per server — nothing tells which still exist', () => {
+    // Character branches (by id and by name) and a second server's branch
+    expect(collectBallast('Some_SV.lua', b(perCharacter))).toEqual([]);
   });
 
   it('never touches the game\'s own files or Master Merchant sales data', () => {
-    expect(collectBallast('ZO_Ingame.lua', b(perCharacter), ctx)).toEqual([]);
-    expect(collectBallast('GS05Data.lua', b(perCharacter), ctx)).toEqual([]);
+    expect(isBallastExcluded('ZO_Ingame.lua')).toBe(true);
+    expect(isBallastExcluded('GS05Data.lua')).toBe(true);
+    expect(isBallastExcluded('LibDebugLogger.lua')).toBe(false);
   });
 
   it('merges findings across files and sizes them by the bytes they cut', () => {
-    const files = ['A.lua', 'B.lua'].map((file) => ({ file, buf: b(perCharacter), hits: collectBallast(file, b(perCharacter), ctx) }));
-    const world = summarizeBallast(files).find((f) => f.id === 'world:NA Megaserver')!;
-    expect(world.files).toEqual(['A.lua', 'B.lua']);
-    expect(world.count).toBe(2);
-    const single = removeEntries(b(perCharacter), files[0].hits[0].nodes).removedBytes;
-    expect(world.bytes).toBe(2 * single);
+    const files = ['A.lua', 'B.lua'].map((file) => ({ file, buf: b(debugLog), hits: collectBallast('LibDebugLogger.lua', b(debugLog)) }));
+    const log = summarizeBallast(files).find((f) => f.id === 'libdebuglogger-log')!;
+    expect(log.files).toEqual(['A.lua', 'B.lua']);
+    expect(log.count).toBe(6);
+    const single = removeEntries(b(debugLog), files[0].hits[0].nodes).removedBytes;
+    expect(log.bytes).toBe(2 * single);
   });
 
   it('reads character names a file records', () => {
@@ -148,10 +142,48 @@ describe('settings cleanup with ballast (preview → apply → undo)', () => {
     expect(fs.readFileSync(path.join(svDir, 'CraftStoreFixedAndImproved.lua'), 'utf-8')).toBe(craftStore);
   });
 
+  it('keeps characters that have no section in AddOnSettings.txt', () => {
+    // Only Alhandur has a section — the game writes one only for characters
+    // whose addons were switched individually.  "Ghost" may be a live character.
+    fs.writeFileSync(path.join(svDir, 'SpentSkillPoints.lua'), perCharacter);
+    const withSsp = [...installed, 'SpentSkillPoints'];
+    expect(previewCleanupSettings(addonsPath, withSsp).ballast.map((f) => f.id).sort())
+      .toEqual(['craftstore-empty-storage', 'libdebuglogger-log']);
+    cleanupSettings(addonsPath, withSsp);
+    expect(fs.readFileSync(path.join(svDir, 'SpentSkillPoints.lua'), 'utf-8')).toBe(perCharacter);
+  });
+
   it('skips files it cannot parse instead of failing', () => {
     fs.writeFileSync(path.join(svDir, 'LibDebugLogger.lua'), 'LibDebugLoggerLog = {["broken"');
     const preview = previewCleanupSettings(addonsPath, installed);
     expect(preview.ballast.map((f) => f.id)).toEqual(['craftstore-empty-storage']);
+  });
+});
+
+describe('cleanup dialog "Select all" of a section', () => {
+  const section: CleanupSection = {
+    key: 'ballast',
+    label: 'Ballast',
+    items: [
+      { id: 'safe-a', label: 'a', selected: true },
+      { id: 'risky', label: 'r', selected: false },
+      { id: 'safe-b', label: 'b', selected: true },
+    ],
+  };
+
+  it('selects only the preselected items, never one that must be ticked by itself', () => {
+    expect([...toggleSectionBulk(section, new Set())].sort()).toEqual(['safe-a', 'safe-b']);
+    expect([...toggleSectionBulk(section, new Set(['safe-a']))].sort()).toEqual(['safe-a', 'safe-b']);
+  });
+
+  it('keeps an item ticked by hand and clears the section when clicked again', () => {
+    expect([...toggleSectionBulk(section, new Set(['risky']))].sort()).toEqual(['risky', 'safe-a', 'safe-b']);
+    expect(toggleSectionBulk(section, new Set(['safe-a', 'safe-b', 'risky'])).size).toBe(0);
+  });
+
+  it('does nothing for a section without preselected items', () => {
+    const none: CleanupSection = { ...section, items: [{ id: 'risky', label: 'r', selected: false }] };
+    expect(toggleSectionBulk(none, new Set()).size).toBe(0);
   });
 });
 

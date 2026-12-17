@@ -1,6 +1,7 @@
 // Copyright (c) 2026 thorstendb
 // SPDX-License-Identifier: MIT
 import React, { useEffect, useRef, useState } from 'react';
+import { UNCERTAIN_ADVICE, UncertainDates, describeUncertainDates, shortDate } from '../../electron/shared/updateDates';
 
 export interface UpdatableAddon {
   folderName: string;
@@ -16,8 +17,13 @@ export interface UpdatableAddon {
   replacementName?: string;
   /** True when detection is based on catalog date only (not version comparison) */
   mightUpdate?: boolean;
-  /** Reason for mightUpdate classification */
+  /** Reason for mightUpdate classification ('date-newer' = uncertain match) */
   mightUpdateReason?: 'not-tracked' | 'version-changed' | 'date-newer';
+  /** Uncertain match on a replacement or overlay row: version and publication
+   *  date disagree — never preselected */
+  uncertain?: boolean;
+  /** The dates an uncertain match rests on (also on 'date-newer' rows) — shown with the versions */
+  uncertainDates?: UncertainDates;
   /** True when this row is a language patch / fix pack layered into another addon's folder */
   overlay?: boolean;
   /** Title of the addon this overlay (or hijacking patch) belongs to */
@@ -30,6 +36,13 @@ export interface UpdatableAddon {
   missingFiles?: string[];
   /** Files changed locally since the install — the update overwrites them */
   modifiedFiles?: string[];
+}
+
+/** Tooltip of an uncertain match: the dates that cause it, then what it can mean */
+export function uncertainTitle(addon: Pick<UpdatableAddon, 'uncertainDates'>): string {
+  return addon.uncertainDates
+    ? `Uncertain match — ${describeUncertainDates(addon.uncertainDates)} ${UNCERTAIN_ADVICE}`
+    : `Uncertain match — ${UNCERTAIN_ADVICE}`;
 }
 
 interface UpdateAllDialogProps {
@@ -55,7 +68,7 @@ const UpdateAllDialog: React.FC<UpdateAllDialogProps> = ({ addons, onConfirm, on
   // replacements/ambiguous/mightUpdate/layered require explicit opt-in — and so
   // does anything with local edits: the update would overwrite the user's fix
   const [selected, setSelected] = useState<Set<string>>(
-    () => new Set([...sure, ...overlays].filter(a => !a.modifiedFiles?.length).map(a => a.catalogId))
+    () => new Set([...sure, ...overlays].filter(a => !a.modifiedFiles?.length && !a.uncertain).map(a => a.catalogId))
   );
 
   useEffect(() => {
@@ -118,6 +131,11 @@ const UpdateAllDialog: React.FC<UpdateAllDialogProps> = ({ addons, onConfirm, on
         {addon.layered && (
           <span style={{ opacity: 0.6, marginLeft: '6px' }}>folder: {addon.folderName}</span>
         )}
+        {addon.uncertain && (
+          <span style={{ marginLeft: '6px', color: 'var(--yellow)' }} title={uncertainTitle(addon)}>
+            ❓ uncertain match
+          </span>
+        )}
         {addon.needsReapply && (
           <span style={{ marginLeft: '6px' }} title="Overwritten by a main-addon update — re-apply to restore the patch">⚠️ re-apply</span>
         )}
@@ -141,9 +159,17 @@ const UpdateAllDialog: React.FC<UpdateAllDialogProps> = ({ addons, onConfirm, on
             ✏️ {addon.modifiedFiles.length} local change(s)
           </span>
         )}
-        <span style={{ opacity: 0.7, marginLeft: '8px' }}>
-          {addon.localVersion || '?'} → {addon.catalogVersion}
-        </span>
+        {addon.uncertainDates ? (
+          // The dates are what makes the match uncertain — show them with the versions
+          <span style={{ opacity: 0.7, marginLeft: '8px' }} title={uncertainTitle(addon)}>
+            {addon.localVersion || '?'} ({shortDate(addon.uncertainDates.installed)})
+            {' → '}{addon.catalogVersion} ({shortDate(addon.uncertainDates.candidate)})
+          </span>
+        ) : (
+          <span style={{ opacity: 0.7, marginLeft: '8px' }}>
+            {addon.localVersion || '?'} → {addon.catalogVersion}
+          </span>
+        )}
       </span>
     </label>
   );
@@ -248,7 +274,7 @@ const UpdateAllDialog: React.FC<UpdateAllDialogProps> = ({ addons, onConfirm, on
                       opacity: 0.7,
                     }}>
                       <SectionCheckbox section={dateNewer} />
-                      <span>📅 Catalog published after the files on disk — version strings contradict ({dateNewer.length})</span>
+                      <span>❓ Uncertain match — published later, but the version reads older ({dateNewer.length})</span>
                     </label>
                     {dateNewer.map(renderRow)}
                   </>
