@@ -343,7 +343,7 @@ ipcMain.handle(IPC_CHANNELS.PREVIEW_FOLDER_HYGIENE, async (_event, addonsPath: s
     return await callFs('previewFolderHygiene', [addonsPath], TIMEOUTS.fs.scan);
   } catch (err: unknown) {
     console.error('Preview folder hygiene error:', err);
-    return { strayManifests: [], duplicates: [], unclaimedRootFiles: [] };
+    return { strayManifests: [], duplicates: [], unclaimedRootFiles: [], bundledLibs: [] };
   }
 });
 
@@ -415,7 +415,7 @@ ipcMain.handle(IPC_CHANNELS.CLEANUP_YAAM_MARKERS, async (_event, addonsPath: str
     return await callFs('cleanupMarkerFiles', [addonsPath], TIMEOUTS.fs.quick);
   } catch (err: unknown) {
     console.error('Cleanup markers error:', err);
-    return 0;
+    return { count: 0, backupDir: '' };
   }
 });
 

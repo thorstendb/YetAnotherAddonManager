@@ -18,10 +18,12 @@ import { scanSpecificAddons, commitBaseline, BaselineEntry } from './addonScanne
 import { loadDatabase, saveDatabase, writeMarkerFile } from './yaamDatabase';
 import { canEnterDir } from './shared/fsWalk';
 import { writeJsonAtomic } from './shared/atomicWrite';
+import { openZip } from './shared/zipArchive';
 import { threadId } from 'worker_threads';
 
 /**
- * Get the Downloads subfolder inside the AddOns folder, creating it if needed.
+ * Get the Downloads folder next to the AddOns folder (live/Downloads),
+ * creating it if needed.
  */
 function getDownloadsDir(addonsPath: string): string {
   const dir = path.join(path.dirname(addonsPath), 'Downloads');
@@ -234,7 +236,7 @@ export function extractAndRegister(
   catalogEntry: CatalogAddon | null,
   opts?: { overlayFor?: string }
 ): { installed: string[]; missingDeps: string[]; unchanged: number; conflictsSwept: string[]; staleRemoved: string[] } {
-  const zip = new AdmZip(zipPath);
+  const zip = openZip(zipPath);
 
   // Capture file manifest from ZIP before extraction (for detecting runtime-created files later)
   const zipFilesByDir = new Map<string, string[]>();
@@ -383,7 +385,9 @@ export function extractAndRegister(
           base.localVersion = localVersionByDir.get(dir) || base.localVersion;
           base.updatedAt = now;
           db.addons[dir] = base;
-          writeMarkerFile(addonsPath, dir, base);
+          // Untracked main addon (no esouid): readMarkerFile discards a marker
+          // without esouid, so writing one would only leave a dead file.
+          if (base.esouid) writeMarkerFile(addonsPath, dir, base);
           changed = true;
           console.log(`[YAAM] Installed overlay #${catalogEntry.id} "${catalogEntry.name}" v${catalogEntry.version} into ${dir} (main identity preserved: #${base.esouid || 'untracked'})`);
           continue;
@@ -613,7 +617,7 @@ export function adoptCachedRelease(addonsPath: string, requests: AdoptRequest[])
     if (!fs.existsSync(zipPath)) { done('no-cache'); continue; }
     if (Math.floor(fs.statSync(zipPath).mtimeMs / 1000) < req.notBefore) { done('stale-cache'); continue; }
     let zip: AdmZip;
-    try { zip = new AdmZip(zipPath); } catch { done('no-cache'); continue; }
+    try { zip = openZip(zipPath); } catch { done('no-cache'); continue; }
     const prefix = `${req.folderName}/`;
     const files = zip.getEntries()
       .filter((e) => !e.isDirectory && e.entryName.startsWith(prefix))

@@ -1531,7 +1531,7 @@ function App() {
     // Replacement candidates are shown in the Update All dialog but
     // NOT counted as pending updates — the user must explicitly opt in.
     return count;
-  }, [addons, getCatalogAddon, isUpdateAvailable, replacementCandidates]);
+  }, [addons, getCatalogAddon, isUpdateAvailable]);
 
   // Count of addons where version comparison is inconclusive (scheme mismatch)
   // but the catalog version string differs from what we recorded at install/reconcile.

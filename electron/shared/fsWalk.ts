@@ -5,10 +5,11 @@ import * as fs from 'fs';
 /**
  * Shared guards for recursive directory walks.
  *
- * Every walk in YAAM is SYNCHRONOUS and runs in the Electron main process.
- * A directory cycle there does not merely slow things down — it wedges the
- * whole process, IPC included, and the UI sits in "Scanning…" forever with no
- * way to recover.  A copying walk can additionally fill the disk.
+ * Every walk in YAAM is SYNCHRONOUS and runs in the filesystem worker thread
+ * (fsWorker.ts).  A directory cycle there does not merely slow things down —
+ * it wedges the worker until the call's timeout terminates it, every other
+ * filesystem call in flight fails with it, and the UI sits in "Scanning…"
+ * meanwhile.  A copying walk can additionally fill the disk.
  *
  * Cycles are not exotic: a Windows junction (mklink /J), a macOS/Linux
  * symlinked folder, or a network mount pointing back up the tree all produce

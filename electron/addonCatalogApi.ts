@@ -427,7 +427,8 @@ export async function fetchAddonDetails(uid: string): Promise<{ description: str
 }
 
 /**
- * Get the Downloads subfolder inside the AddOns folder, creating it if needed.
+ * Get the Downloads folder next to the AddOns folder (live/Downloads),
+ * creating it if needed.
  */
 function getDownloadsDir(addonsPath: string): string {
   const dir = path.join(path.dirname(addonsPath), 'Downloads');

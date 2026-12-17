@@ -346,13 +346,10 @@ export function parseVersionParts(raw: string): {
     if (sfxNums) {
       suffixParts = sfxNums.map(Number);
     }
-    // Remove the suffix portion from s so that base parts are clean
-    const suffixStart = suffixMatch.index! + (suffixMatch[0].length - suffixMatch[0].trimStart().length);
-    // Find where the suffix keyword starts (might have a leading separator)
-    const fullMatchIdx = s.indexOf(suffixMatch[0]);
-    // Keep everything before the suffix keyword; some leading chars may be separators
-    // We need to find the actual keyword position
-    const keywordIdx = s.toLowerCase().indexOf(suffix, fullMatchIdx);
+    // Cut the suffix off so the base parts stay clean.  The match may begin
+    // with one separator or digit before the keyword ("3.0r5.0" matches
+    // "0r5.0"), so locate the keyword itself inside the match.
+    const keywordIdx = s.toLowerCase().indexOf(suffix, suffixMatch.index!);
     s = s.substring(0, keywordIdx).replace(/[\s._-]+$/, '');
   }
 
@@ -384,9 +381,17 @@ export function parseVersionParts(raw: string): {
  *   "1.0 rev3" ≡ "1.0 r3"     (equivalent suffix keywords)
  *
  * Strategy: strip decoration (prefixes, separators, keywords) and compare the
- * remaining digit sequences. Deliberately strict: the FULL digit sequence must
- * match, so "2.0" vs "2.0 r41" and "2.0 r41" vs "2.0 r42" stay different and
- * are ordered by compareVersionStrings as before.
+ * remaining digit groups. Deliberately strict:
+ *   - the FULL digit sequence must match, so "2.0" vs "2.0 r41" and
+ *     "2.0 r41" vs "2.0 r42" stay different;
+ *   - the same NUMBER of groups is the same shape, so the groups must match
+ *     one by one: "2.1.10" ≠ "2.11.0", "1.03" ≠ "10.3" (same digits, different
+ *     releases);
+ *   - a different number of groups is a format change, accepted only where it
+ *     is explained: one side is a bare integer (AddOnVersion "4057" ≡
+ *     "4.0.5.7") or a group was zero-padded ("1.03" ≡ "1.0.3": group "03"
+ *     = "0" + "3").  "11.2" vs "1.1.2" or "1.10" vs "1.1.0" are not
+ *     explained and stay different.
  * Only an EQUALITY test — ordering still goes through compareVersionStrings.
  */
 export function versionsDigitEqual(a: string, b: string): boolean {
@@ -416,10 +421,34 @@ export function versionsDigitEqual(a: string, b: string): boolean {
       && va.subParts.every((p, i) => p === vb.subParts[i]);
   }
 
-  const rawDigits = (s: string): string => (s.match(/\d+/g) || []).join('');
-  const da = rawDigits(sa);
-  const db = rawDigits(sb);
-  return da !== '' && da === db;
+  const ga = sa.match(/\d+/g) || [];
+  const gb = sb.match(/\d+/g) || [];
+  if (ga.length === 0 || ga.join('') !== gb.join('')) return false;
+  if (ga.length === gb.length) return ga.every((g, i) => g === gb[i]);
+  const [shorter, longer] = ga.length < gb.length ? [ga, gb] : [gb, ga];
+  if (shorter.length === 1) return true; // AddOnVersion integer vs dotted
+  return digitGroupsZeroSplit(shorter, longer);
+}
+
+/**
+ * True when `longer` is `shorter` with some groups split at zero padding:
+ * each group of `shorter` equals a run of consecutive groups of `longer`, and
+ * every piece of a split run except the last is all zeros ("03" → "0" "3",
+ * "012" → "0" "12").  Runs that would split a non-zero digit ("11" → "1" "1",
+ * "10" → "1" "0") or straddle a group boundary are rejected.
+ */
+function digitGroupsZeroSplit(shorter: string[], longer: string[]): boolean {
+  let j = 0;
+  for (const group of shorter) {
+    const start = j;
+    let run = '';
+    while (j < longer.length && run.length < group.length) run += longer[j++];
+    if (run !== group) return false;
+    for (let k = start; k < j - 1; k++) {
+      if (!/^0+$/.test(longer[k])) return false;
+    }
+  }
+  return j === longer.length;
 }
 
 /**
@@ -497,9 +526,11 @@ export function compareVersionStrings(a: string, b: string, catalogDateEpoch?: n
         }
         return 0;
       } else {
-        // local is semver/short, catalog switched to date-based
-        // → compare catalog upload date against local date proxy
-        //   (upload date is the reliable anchor)
+        // local is semver/short, catalog is date-based.  The catalog always
+        // carries the NEWEST release, so a non-date local version predates
+        // the author's switch to dates → older.  The two numbers themselves
+        // are not comparable ("2.5.0" vs "2020.01.01" says nothing), which is
+        // why no numeric comparison happens here.
         return -1;
       }
     }

@@ -5,6 +5,7 @@ import * as path from 'path';
 import AdmZip from 'adm-zip';
 import { AddonSettingsData, SavedVarsInfo, SvBallastFinding } from './shared/types';
 import { writeFileAtomic } from './shared/atomicWrite';
+import { openZip } from './shared/zipArchive';
 import { BallastContext, KNOWN_WORLDS, RuleHit, collectBallast, lastCharacterNames, summarizeBallast } from './svBallast';
 import { removeEntries } from './svParse';
 
@@ -29,6 +30,57 @@ function getBackupDir(addonsPath: string, subDir: string): string {
   const dir = path.join(getLiveDir(addonsPath), 'YAAM', 'Backup', subDir);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+/**
+ * Resolve `rel` below `root`, or null when it would land anywhere else
+ * ("../" segments, absolute paths, drive letters).  Paths read from an
+ * archive or a profile file are untrusted: a crafted entry name must never
+ * write outside the folder it claims to belong to (zip-slip).
+ */
+function resolveInside(root: string, rel: string): string | null {
+  const base = path.resolve(root);
+  const dest = path.resolve(base, rel);
+  return dest.startsWith(base + path.sep) ? dest : null;
+}
+
+/** An addon folder name from an archive or profile: one plain path segment. */
+function addonFolderRoot(addonsPath: string, folderName: string): string | null {
+  if (!folderName || folderName.includes('..') || /[\\/]/.test(folderName)) return null;
+  return resolveInside(addonsPath, folderName);
+}
+
+/**
+ * Write the entries of `zip` below `<zipPrefix><folderName>/` into
+ * AddOns/<folderName>/.  Every entry is confined to that one folder: an entry
+ * resolving anywhere else — outside AddOns or into another addon's folder —
+ * is skipped and reported, never written.  Returns the number of files
+ * written (0 = nothing of this folder was restored).
+ */
+function extractAddonFolder(zip: AdmZip, zipPrefix: string, folderRoot: string, folderName: string, errors: string[]): number {
+  const entryPrefix = `${zipPrefix}${folderName}/`;
+  let written = 0;
+  // No upfront mkdir of folderRoot: if every entry is rejected, an empty
+  // folder left behind would later count as "installed" and block the
+  // catalog install of that addon.
+  for (const entry of zip.getEntries()) {
+    if (!entry.entryName.startsWith(entryPrefix)) continue;
+    const rel = entry.entryName.slice(entryPrefix.length);
+    if (!rel) continue; // the folder entry itself
+    const dest = resolveInside(folderRoot, rel);
+    if (!dest) {
+      errors.push(`Skipped unsafe path: ${entry.entryName}`);
+      continue;
+    }
+    if (entry.isDirectory) {
+      fs.mkdirSync(dest, { recursive: true });
+    } else {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      writeFileAtomic(dest, entry.getData());
+      written++;
+    }
+  }
+  return written;
 }
 
 /**
@@ -137,6 +189,33 @@ export function parseAddonSettings(addonsPath: string): AddonSettingsData {
 }
 
 /**
+ * Character names found per SavedVariables file, keyed by absolute path and
+ * valid while size and mtime are unchanged — the game rewrites a file on
+ * every logout, so an unchanged stat means unchanged content.
+ */
+const svCharNameCache = new Map<string, { size: number; mtimeMs: number; names: string[] }>();
+
+function characterNamesInSvFile(filePath: string): string[] {
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(filePath);
+  } catch {
+    svCharNameCache.delete(filePath);
+    return [];
+  }
+  const cached = svCharNameCache.get(filePath);
+  if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) return cached.names;
+  let names: string[];
+  try {
+    names = lastCharacterNames(fs.readFileSync(filePath)).filter(Boolean);
+  } catch {
+    return [];
+  }
+  svCharNameCache.set(filePath, { size: st.size, mtimeMs: st.mtimeMs, names });
+  return names;
+}
+
+/**
  * Scan SavedVariables .lua files for ["$LastCharacterName"] = "Name" entries
  * and add any missing characters to the settings data.
  */
@@ -164,29 +243,15 @@ function enrichCharactersFromSavedVars(addonsPath: string, settings: AddonSettin
     }
   }
 
-  // Scan SavedVariables files for $LastCharacterName (stop early when possible)
-  const charNameRe = /\["\$LastCharacterName"\]\s*=\s*"([^"]+)"/g;
+  // Scan EVERY SavedVariables file for $LastCharacterName.  An early stop
+  // ("no new name in 5 files") depended on directory order and verifiably
+  // missed characters; the per-file cache keeps repeated calls cheap instead.
   const discoveredNames = new Set<string>();
-
   const files = fs.readdirSync(svDir).filter((f) => f.endsWith('.lua'));
-  let staleCount = 0;
   for (const file of files) {
-    const sizeBefore = discoveredNames.size;
-    const filePath = path.join(svDir, file);
-    let content: string;
-    try {
-      content = fs.readFileSync(filePath, 'utf-8');
-    } catch {
-      continue;
+    for (const name of characterNamesInSvFile(path.join(svDir, file))) {
+      discoveredNames.add(name);
     }
-    let match: RegExpExecArray | null;
-    charNameRe.lastIndex = 0;
-    while ((match = charNameRe.exec(content)) !== null) {
-      discoveredNames.add(match[1]);
-    }
-    // Stop early if no new names found in 5 consecutive files
-    staleCount = discoveredNames.size > sizeBefore ? 0 : staleCount + 1;
-    if (staleCount >= 5 && discoveredNames.size > 0) break;
   }
 
   // Add missing characters
@@ -440,11 +505,14 @@ export function deleteSavedVars(
 
   const files = fs.readdirSync(svDir).filter((f) => f.endsWith('.lua'));
 
+  const wanted = addonName.toLowerCase();
   for (const file of files) {
     const baseName = file.replace(/\.lua$/, '');
-    // Exact match or underscore-separated prefix (e.g. "Addon_SavedVars")
-    // avoids matching "AddonBanking" when deleting "Addon"
-    if (baseName === addonName || baseName.startsWith(addonName + '_')) {
+    // Exact name only — the game names the file exactly after the addon, and
+    // callers pass sub-addon names separately.  A prefix ("Addon_") would
+    // also take the file of an unrelated installed addon "Addon_Extra".
+    // Case-insensitive like isOwnedSavedVars (Windows file names).
+    if (baseName.toLowerCase() === wanted) {
       // Create backup dir only if we actually have files to back up
       if (deleted.length === 0) {
         fs.mkdirSync(backupDir, { recursive: true });
@@ -841,9 +909,6 @@ export function listSavedVarsBackups(addonsPath: string): SvBackupEntry[] {
     // Parse type and timestamp from dir name: "_backup_YYYY-MM-DD_HH-mm-ss" or "_cleanup_backup_..."
     const isCleanup = dir.name.startsWith('_cleanup_backup_');
     const tsMatch = dir.name.match(/(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})$/);
-    const timestamp = tsMatch
-      ? tsMatch[1].replace('_', 'T').replace(/-/g, (m, offset: number) => offset > 4 && offset < 10 ? '-' : offset > 12 ? ':' : m) 
-      : dir.name;
 
     // Parse "YYYY-MM-DD_HH-mm-ss" → ISO
     let isoTimestamp = dir.name;
@@ -1154,16 +1219,21 @@ export function importProfile(
   if (data.bundledAddons) {
     for (const [folderName, base64Zip] of Object.entries(data.bundledAddons)) {
       // Validate folder name to prevent path traversal
-      const resolvedBundle = path.resolve(addonsPath, folderName);
-      if (!resolvedBundle.startsWith(addonsPath + path.sep) || folderName.includes('..')) {
+      const folderRoot = addonFolderRoot(addonsPath, folderName);
+      if (!folderRoot) {
         errors.push(`Skipped unsafe bundled addon folder: ${folderName}`);
         continue;
       }
       try {
         const zipBuffer = Buffer.from(base64Zip, 'base64');
-        const zip = new AdmZip(zipBuffer);
-        zip.extractAllTo(addonsPath, true);
-        restoredBundles.push(folderName);
+        const zip = openZip(zipBuffer);
+        // Only the bundle's own folder: an archive under the key "Foo" must
+        // not write into other addons' folders or the AddOns root.
+        if (extractAddonFolder(zip, '', folderRoot, folderName, errors) > 0) {
+          restoredBundles.push(folderName);
+        } else {
+          errors.push(`Bundled addon ${folderName}: no files for this folder in its archive`);
+        }
       } catch (err: unknown) {
         errors.push(`Bundled addon ${folderName}: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -1305,7 +1375,7 @@ export function previewProfileZip(zipPath: string): {
   savedVarFiles: string[]; exportedAt: string; isFullArchive: boolean;
   addonList: { folderName: string; isLibrary: boolean }[];
 } {
-  const zip = new AdmZip(zipPath);
+  const zip = openZip(zipPath);
   const profileEntry = zip.getEntry('profile.json');
   if (!profileEntry) throw new Error('Invalid ZIP profile: missing profile.json');
   const profile = JSON.parse(zip.readAsText(profileEntry));
@@ -1359,7 +1429,7 @@ export function importProfileFromZip(
   const restoredBundles: string[] = [];
   const errors: string[] = [];
 
-  const zip = new AdmZip(zipPath);
+  const zip = openZip(zipPath);
   const profileEntry = zip.getEntry('profile.json');
   if (!profileEntry) throw new Error('Invalid ZIP profile: missing profile.json');
   const profile = JSON.parse(zip.readAsText(profileEntry));
@@ -1451,24 +1521,13 @@ export function importProfileFromZip(
     for (const folderName of folderNames) {
       if (restoredFromZip.has(folderName)) continue; // AddOns/ takes priority over BundledAddons/
       if (options?.addonFilter && options.addonFilter[folderName] === false) continue; // User deselected this addon
-      const resolvedBundle = path.resolve(addonsPath, folderName);
-      if (!resolvedBundle.startsWith(addonsPath + path.sep) || folderName.includes('..')) {
+      const folderRoot = addonFolderRoot(addonsPath, folderName);
+      if (!folderRoot) {
         errors.push(`Skipped unsafe addon folder: ${folderName}`);
         continue;
       }
       try {
-        const entryPrefix = `${prefix}${folderName}/`;
-        const entries = zip.getEntries().filter(e => e.entryName.startsWith(entryPrefix));
-        for (const entry of entries) {
-          const relativePath = entry.entryName.slice(prefix.length);
-          const destPath = path.join(addonsPath, relativePath);
-          if (entry.isDirectory) {
-            fs.mkdirSync(destPath, { recursive: true });
-          } else {
-            fs.mkdirSync(path.dirname(destPath), { recursive: true });
-            writeFileAtomic(destPath, entry.getData());
-          }
-        }
+        if (extractAddonFolder(zip, prefix, folderRoot, folderName, errors) === 0) continue;
         restoredFromZip.add(folderName);
         restoredBundles.push(folderName);
       } catch (err: unknown) {

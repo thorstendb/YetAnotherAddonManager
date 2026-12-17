@@ -1628,6 +1628,9 @@ export function undoFolderHygiene(
 
 // ─── Removed/ management (global restore path for every move-style delete) ───
 
+/** Earlier removals of a folder that was removed again: Removed/_previous/<stamp>/<name> */
+const REMOVED_PREVIOUS_DIR = '_previous';
+
 /** One restorable entry from the Removed/ folder. */
 export interface RemovedEntry {
   /** Display name (folder or file name) */
@@ -1691,6 +1694,26 @@ export function listRemovedEntries(addonsPath: string): RemovedEntry[] {
       }
       continue;
     }
+    if (entry.name === REMOVED_PREVIOUS_DIR) {
+      // Earlier removals of a folder that was removed again later: each
+      // stamp holds whole addon folders, restored under their own name.
+      const previousRoot = path.join(removedRoot, REMOVED_PREVIOUS_DIR);
+      for (const stamp of fs.readdirSync(previousRoot, { withFileTypes: true })) {
+        if (!stamp.isDirectory()) continue;
+        for (const name of fs.readdirSync(path.join(previousRoot, stamp.name))) {
+          const st = statOf(path.join(previousRoot, stamp.name, name));
+          results.push({
+            name,
+            relPath: `${REMOVED_PREVIOUS_DIR}/${stamp.name}/${name}`,
+            fromHygiene: false,
+            isDirectory: st.isDir,
+            sizeBytes: st.size,
+            mtimeMs: st.mtimeMs,
+          });
+        }
+      }
+      continue;
+    }
     const st = statOf(path.join(removedRoot, entry.name));
     results.push({
       name: entry.name,
@@ -1739,9 +1762,10 @@ export function restoreRemovedEntry(
   if (!fs.existsSync(src)) {
     return { restored: false, target: '', error: 'Entry no longer exists' };
   }
-  // Hygiene entries carry their original AddOns-relative path after the stamp
-  const hygieneMatch = relPath.match(/^_hygiene\/[^/]+\/(.+)$/);
-  const targetRel = hygieneMatch ? hygieneMatch[1] : relPath;
+  // Hygiene and _previous entries carry their original AddOns-relative path
+  // after the stamp
+  const stampedMatch = relPath.match(/^(?:_hygiene|_previous)\/[^/]+\/(.+)$/);
+  const targetRel = stampedMatch ? stampedMatch[1] : relPath;
   const dest = path.resolve(addonsPath, targetRel);
   if (!dest.startsWith(path.resolve(addonsPath) + path.sep)) {
     return { restored: false, target: targetRel, error: 'Invalid target path' };
@@ -1760,18 +1784,30 @@ export function restoreRemovedEntry(
 
 // ─── Deletion / Cleanup ───
 
+/**
+ * Move addon folders into Removed/<name>.  Removed/ is the global Go-Back
+ * path, so nothing in it is ever deleted: when Removed/<name> already holds
+ * an earlier removal of the same folder, that copy is first moved aside to
+ * Removed/_previous/<stamp>/<name> (still listed and restorable).  If moving
+ * it aside fails, the folder stays in AddOns — no copy is lost either way.
+ */
 function moveToRemoved(addonsPath: string, folderNames: string[]): string[] {
   const removedDir = path.join(path.dirname(addonsPath), 'Removed');
   if (!fs.existsSync(removedDir)) {
     fs.mkdirSync(removedDir, { recursive: true });
   }
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const moved: string[] = [];
   for (const name of folderNames) {
     const src = path.join(addonsPath, name);
     const dest = path.join(removedDir, name);
     if (fs.existsSync(src)) {
       try {
-        if (fs.existsSync(dest)) fs.rmSync(dest, { recursive: true, force: true });
+        if (fs.existsSync(dest)) {
+          const asideDir = path.join(removedDir, REMOVED_PREVIOUS_DIR, stamp);
+          fs.mkdirSync(asideDir, { recursive: true });
+          fs.renameSync(dest, path.join(asideDir, name));
+        }
         fs.renameSync(src, dest);
         moved.push(name);
       } catch (err) {
